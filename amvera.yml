@@ -2,11 +2,11 @@ meta:
   environment: python
   toolchain:
     name: pip
-    version: 3.10
+    version: 3.11
 
 build:
   requirementsPath: requirements.txt
-  useCache: true
 
 run:
   command: uvicorn main:app --host 0.0.0.0 --port 80
+  containerPort: 80
