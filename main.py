@@ -25,6 +25,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from dotenv import load_dotenv
+
+# Локально читаем .env (на Amvera переменные приходят из окружения платформы).
+# Вызов должен идти до импорта database.py — тот читает DATABASE_URL при импорте.
+load_dotenv()
+
 from fastapi import (
     FastAPI,
     WebSocket,

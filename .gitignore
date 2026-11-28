@@ -2,6 +2,19 @@ venv/
 .venv/
 __pycache__/
 *.pyc
-.env
-ЗАДАЧИ/
 .pytest_cache/
+
+# Секреты и локальные настройки — только .env.example попадает в git
+.env
+.env.*
+!.env.example
+
+# Каталоги моста bridge.py (создаются в рантайме)
+ЗАДАЧИ/
+
+# Логи и мусор редакторов/ОС
+*.log
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -11,6 +11,7 @@ postgresql://postgres:postgres@localhost:5432/chat_db.
 import os
 from datetime import datetime
 
+from dotenv import load_dotenv
 from sqlalchemy import (
     create_engine,
     Column,
@@ -21,17 +22,49 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import sessionmaker, declarative_base
 
+# .env читается только локально; на Amvera переменные приходят из окружения.
+load_dotenv()
+
+
+def normalize_database_url(raw: str) -> str:
+    """Привести строку подключения к виду, который понимает SQLAlchemy 2.x.
+
+    При копировании DATABASE_URL на платформы часто попадают:
+      * префикс ``postgres://`` (SQLAlchemy 2.x его больше не поддерживает
+        и падает с ошибкой "Can't load plugin: sqlalchemy.dialects:postgres");
+      * префикс ``psql://``;
+      * пробелы/переводы строк по краям.
+    """
+    url = (raw or "").strip().strip('"').strip("'")
+    for prefix in ("postgres://", "psql://"):
+        if url.startswith(prefix):
+            url = "postgresql://" + url[len(prefix):]
+            break
+    return url
+
+
 # --- Конфигурация подключения -------------------------------------------------
 # Пример для Amvera/облака:
 #   postgresql://user:password@host:5432/dbname
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://postgres:postgres@localhost:5432/chat_db",
+DATABASE_URL = normalize_database_url(
+    os.getenv(
+        "DATABASE_URL",
+        "postgresql://postgres:postgres@localhost:5432/chat_db",
+    )
 )
 
 # pool_pre_ping=True — проверяем соединение перед использованием,
 # чтобы избежать ошибок после простоя (важно для облачного PostgreSQL).
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=10, max_overflow=20)
+# pool_recycle — переоткрывать соединения старше 30 минут.
+# Размеры пула вынесены в переменные окружения: у облачных PostgreSQL
+# есть лимит одновременных подключений.
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=1800,
+    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "5")),
+)
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
