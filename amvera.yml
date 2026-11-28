@@ -1,0 +1,34 @@
+# =============================================================
+# amvera.yml — конфигурация деплоя для платформы Amvera.
+# Документация: https://docs.amvera.ru/applications/configuration/config-file.html
+# =============================================================
+
+# Секция meta: окружение и версия Python.
+meta:
+  environment: python
+  toolchain:
+    name: pip
+    version: "3.11"
+
+# Секция build: где лежит requirements.txt и нужно ли кешировать зависимости.
+build:
+  requirementsPath: requirements.txt
+  useCache: true
+
+# Секция run: команда запуска и порт контейнера.
+# Amvera проксирует внешний трафик на containerPort.
+# PORT — переменная окружения (по умолчанию 80, как требует Amvera).
+run:
+  command: sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-80}"
+  containerPort: 80
+  # Постоянное хранилище (для файлов ЗАДАЧИ/, если bridge запущен рядом).
+  persistenceMount: /data
+
+# Переменные окружения задаются в личном кабинете Amvera
+# (Настройки проекта -> Переменные окружения):
+#   DATABASE_URL       — строка подключения к PostgreSQL Amvera.
+#   API_SECRET_TOKEN   — Bearer-токен для защиты API.
+#   PORT               — порт контейнера (по умолчанию 80).
+#
+# ВАЖНО: секреты (DATABASE_URL, API_SECRET_TOKEN) НЕ храните в репозитории.
+# Добавляйте их только через веб-интерфейс Amvera как скрытые переменные.
