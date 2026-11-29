@@ -8,7 +8,8 @@
 
 - Real-time обновление интерфейса через WebSocket.
 - История сообщений хранится в PostgreSQL.
-- API защищён Bearer-токеном (`API_SECRET_TOKEN`).
+- API защищён токеном `API_SECRET_TOKEN`: браузер получает HttpOnly-cookie после
+  входа по коду, скрипты (`bridge.py`) ходят с `Authorization: Bearer`.
 - Вход на страницу чата по коду доступа (`CHAT_ACCESS_CODE`, по умолчанию `007`).
 - Скрипт-мост `bridge.py` пересылает сообщения пользователя с тегами `@KODA` / `@DSH`
   в каталог `ЗАДАЧИ/ВХОДЯЩИЕ/` и отправляет ответы агентов обратно в чат.
@@ -91,9 +92,13 @@ http://127.0.0.1:8000
 ```
 
 При первом открытии страница попросит код доступа. По умолчанию это `007`
-(см. `.env.example` → `CHAT_ACCESS_CODE`). После верного кода сервер выдаёт API-токен,
-который сохраняется в `localStorage`, поэтому повторно вводить код не нужно.
-Выйти и сбросить токен можно кнопкой «Выйти» в шапке чата.
+(см. `.env.example` → `CHAT_ACCESS_CODE`). После верного кода сервер ставит
+HttpOnly-cookie сессии, поэтому повторно вводить код не нужно, а токен
+недоступен из JavaScript и не попадает в URL/логи.
+Выйти и сбросить сессию можно кнопкой «Выйти» в шапке чата.
+
+Для локального запуска по `http` задайте `COOKIE_SECURE=0`, иначе браузер
+не сохранит Secure-cookie.
 
 ### 6. Запустить скрипт-мост
 
@@ -169,6 +174,7 @@ git push -u origin main
 | `DATABASE_URL`      | строка подключения к PostgreSQL (см. шаг 2)    | да      |
 | `API_SECRET_TOKEN`  | сгенерированный токен, напр. `python -c "import secrets; print(secrets.token_urlsafe(32))"` | да |
 | `CHAT_ACCESS_CODE`  | код для входа на страницу чата (по умолчанию `007`); смените на свой | да |
+| `COOKIE_SECURE`     | `1` на HTTPS (по умолчанию); `0` — только для локального http | нет     |
 | `PORT`              | `80` (по умолчанию контейнер Amvera слушает 80)| нет     |
 
 ### 5. Запустить сборку и проверить
@@ -252,34 +258,39 @@ http://127.0.0.1:8000/docs
 | Метод | URL                          | Auth | Описание |
 |-------|------------------------------|------|----------|
 | GET   | `/`                          | нет  | HTML-страница чата |
-| POST  | `/api/login`                 | нет  | Проверить код доступа, получить Bearer-токен |
+| POST  | `/api/login`                 | нет  | Проверить код доступа и поставить HttpOnly-cookie сессии |
+| POST  | `/api/logout`                | нет  | Сбросить cookie сессии |
 | POST  | `/api/messages`              | да   | Сохранить и разослать сообщение |
 | GET   | `/api/messages?since_id=N`   | да   | Получить сообщения с id > N |
-| WS    | `/ws?token=<API_SECRET_TOKEN>` | да | Real-time трансляция сообщений |
+| WS    | `/ws`                        | да   | Real-time трансляция (аутентификация по cookie) |
 
 Пример запроса:
 
 ```bash
-# Вход по коду: получаем токен
-curl -X POST http://127.0.0.1:8000/api/login \
+# Вход по коду: сервер сохраняет cookie в файл cookie.txt
+curl -c cookie.txt -X POST http://127.0.0.1:8000/api/login \
   -H "Content-Type: application/json" \
   -d '{"code":"007"}'
 
-# Отправка сообщения с полученным токеном
-curl -X POST http://127.0.0.1:8000/api/messages \
-  -H "Authorization: Bearer local-dev-token" \
+# Отправка сообщения с cookie
+curl -b cookie.txt -X POST http://127.0.0.1:8000/api/messages \
   -H "Content-Type: application/json" \
   -d '{"sender":"user","text":"@KODA привет"}'
 ```
+
+Скрипты и `bridge.py` вместо cookie используют Bearer-токен:
+`-H "Authorization: Bearer $API_SECRET_TOKEN"`.
 
 ---
 
 ## Безопасность
 
 - Вход на страницу выполняется по коду доступа (`CHAT_ACCESS_CODE`). Код проверяется
-  на сервере в `POST /api/login`, взамен выдаётся Bearer-токен `API_SECRET_TOKEN`.
-- Все API-эндпоинты (POST/GET `/api/messages`) и WebSocket `/ws` защищены этим токеном
-  (`Authorization: Bearer <API_SECRET_TOKEN>` для HTTP, `?token=...` для WS).
+  на сервере в `POST /api/login`; при успехе ставится HttpOnly-cookie со значением
+  `API_SECRET_TOKEN` (`HttpOnly`, `Secure`, `SameSite=Lax`). Токен не отдаётся в ответ,
+  не хранится в `localStorage` и не попадает в URL/access-логи.
+- API-эндпоинты принимают cookie сессии **или** `Authorization: Bearer <API_SECRET_TOKEN>`
+  (второй способ — для `bridge.py` и внешних скриптов). WebSocket `/ws` — только cookie.
 - Пароль базы данных, токен и код доступа **не хранятся в коде**, только в переменных
   окружения (локально — в `.env`, на Amvera — в переменных проекта).
 - В продакшене сузьте CORS в `main.py` (замените `allow_origins=["*"]` на ваш домен).

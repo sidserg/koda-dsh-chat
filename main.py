@@ -12,8 +12,10 @@ KODA и DSH.
 
 Безопасность:
   Вход выполняется по коду доступа (POST /api/login, переменная CHAT_ACCESS_CODE).
-  В ответ на верный код сервер выдаёт Bearer-токен API_SECRET_TOKEN.
-  Все API-эндпоинты (POST/GET /api/messages) и WebSocket защищены этим токеном.
+  При верном коде сервер ставит HttpOnly-cookie сессии со значением API_SECRET_TOKEN;
+  сам токен в ответ не отдаётся и в URL не передаётся.
+  API-эндпоинты принимают либо эту cookie, либо Bearer-токен (для bridge.py).
+  WebSocket /ws аутентифицируется только cookie.
   Токен берётся из переменной окружения API_SECRET_TOKEN
   (фолбэк 'local-dev-token' — только для локальной разработки).
 
@@ -42,6 +44,8 @@ from fastapi import (
     HTTPException,
     Header,
     Query,
+    Request,
+    Response,
     BackgroundTasks,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -54,8 +58,14 @@ from database import Message, SessionLocal, init_db, get_db
 # --- Конфигурация -------------------------------------------------------------
 API_SECRET_TOKEN = os.getenv("API_SECRET_TOKEN", "local-dev-token")
 # Код доступа, который пользователь вводит на странице входа.
-# Проверяется на сервере; взамен выдаётся API_SECRET_TOKEN (см. /api/login).
+# Проверяется на сервере; при успехе ставится HttpOnly-cookie с токеном.
 CHAT_ACCESS_CODE = os.getenv("CHAT_ACCESS_CODE", "007")
+# Имя cookie сессии. Значение — API_SECRET_TOKEN; JS его не видит (HttpOnly).
+COOKIE_NAME = "chat_session"
+COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 дней
+# Secure-флаг: на HTTPS должен быть включён. Для локальной разработки
+# по http его можно отключить переменной COOKIE_SECURE=0.
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "1") != "0"
 PORT = int(os.getenv("PORT", "8000"))
 
 BASE_DIR = Path(__file__).parent
@@ -130,30 +140,67 @@ class LoginIn(BaseModel):
 
 
 # --- Авторизация --------------------------------------------------------------
-def verify_token(authorization: Optional[str] = Header(None)) -> bool:
-    """Dependency: проверяет заголовок 'Authorization: Bearer <token>'."""
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
-    parts = authorization.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Invalid Authorization scheme")
-    if parts[1] != API_SECRET_TOKEN:
-        raise HTTPException(status_code=403, detail="Invalid token")
-    return True
+def _token_matches(candidate: Optional[str]) -> bool:
+    """Сравнить токен с API_SECRET_TOKEN в константном времени."""
+    if not candidate:
+        return False
+    return hmac.compare_digest(
+        candidate.encode("utf-8"), API_SECRET_TOKEN.encode("utf-8")
+    )
+
+
+def verify_token(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+) -> bool:
+    """Dependency: пропускает запрос с Bearer-токеном или cookie сессии.
+
+    Bearer нужен bridge.py и внешним клиентам. Браузер аутентифицируется
+    HttpOnly-cookie: токен не попадает ни в JS, ни в URL (а значит, и в логи).
+    """
+    if authorization:
+        parts = authorization.split()
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise HTTPException(status_code=401, detail="Invalid Authorization scheme")
+        if not _token_matches(parts[1]):
+            raise HTTPException(status_code=403, detail="Invalid token")
+        return True
+
+    if _token_matches(request.cookies.get(COOKIE_NAME)):
+        return True
+
+    raise HTTPException(status_code=401, detail="Not authenticated")
 
 
 @app.post("/api/login")
-def login(payload: LoginIn) -> dict:
-    """Проверяет код доступа и возвращает Bearer-токен для API.
+def login(payload: LoginIn, response: Response) -> dict:
+    """Проверяет код доступа и ставит HttpOnly-cookie сессии.
 
     Код хранится в переменной окружения CHAT_ACCESS_CODE (по умолчанию '007').
-    Сравнение идёт в константном времени, чтобы не утекала длина совпадения.
+    Сравнение идёт в константном времени. Сам токен в ответ не отдаётся.
     """
     if not hmac.compare_digest(
         payload.code.encode("utf-8"), CHAT_ACCESS_CODE.encode("utf-8")
     ):
         raise HTTPException(status_code=401, detail="Invalid access code")
-    return {"token": API_SECRET_TOKEN}
+
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=API_SECRET_TOKEN,
+        max_age=COOKIE_MAX_AGE,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response) -> dict:
+    """Сбрасывает cookie сессии."""
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+    return {"ok": True}
 
 
 # --- Старт приложения ---------------------------------------------------------
@@ -232,17 +279,15 @@ def list_messages(
 
 
 @app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket, token: Optional[str] = Query(None)) -> None:
+async def ws_endpoint(ws: WebSocket) -> None:
     """
     WebSocket-эндпоинт.
-    Токен передаётся query-параметром: /ws?token=<API_SECRET_TOKEN>.
-    При подключении выгружает последние 50 сообщений (история),
-    далее держит соединение открытым и получает широковещательные рассылки.
+    Аутентификация — по HttpOnly-cookie сессии: токен не попадает в URL,
+    поэтому его не видно в access-логах. При подключении выгружает последние
+    50 сообщений (история), далее держит соединение открытым.
     """
-    # Без валидного токена соединение не принимаем (код 1008 — policy violation).
-    if token is None or not hmac.compare_digest(
-        token.encode("utf-8"), API_SECRET_TOKEN.encode("utf-8")
-    ):
+    # Без валидной cookie соединение не принимаем (код 1008 — policy violation).
+    if not _token_matches(ws.cookies.get(COOKIE_NAME)):
         await ws.close(code=1008)
         return
 

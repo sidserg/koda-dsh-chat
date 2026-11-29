@@ -69,9 +69,8 @@
 
     <script>
         // --- Авторизация по коду ----------------------------------------------
-        // Код проверяется на сервере (POST /api/login), взамен выдаётся API-токен.
-        // Токен храним в localStorage, чтобы не вводить код при каждом заходе.
-        let TOKEN = localStorage.getItem('API_TOKEN');
+        // Код проверяется на сервере (POST /api/login). При успехе сервер ставит
+        // HttpOnly-cookie: токен не хранится в JS и не попадает в URL.
 
         // --- DOM-ссылки -------------------------------------------------------
         const messagesEl = document.getElementById('messages');
@@ -133,11 +132,10 @@
             loginError.classList.add('hidden');
         }
 
-        async function tokenIsValid(token) {
+        // Проверяем, жива ли cookie-сессия (GET требует авторизации).
+        async function sessionIsValid() {
             try {
-                const res = await fetch('/api/messages?limit=1', {
-                    headers: { 'Authorization': 'Bearer ' + token }
-                });
+                const res = await fetch('/api/messages?limit=1');
                 return res.ok;
             } catch (err) {
                 return false;
@@ -150,8 +148,8 @@
         let reconnectDelay = 1000;
 
         function connect() {
-            // Токен передаём query-параметром: сервер без него соединение не примет.
-            ws = new WebSocket(wsScheme + '://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN));
+            // Cookie сессии браузер прикладывает к handshake сам — токен не нужен.
+            ws = new WebSocket(wsScheme + '://' + location.host + '/ws');
 
             ws.onopen = function () {
                 setStatus('в сети', 'bg-emerald-100 text-emerald-700');
@@ -169,9 +167,7 @@
 
             ws.onclose = function (e) {
                 if (e.code === 1008) {
-                    // Сервер отклонил токен — возвращаемся к экрану входа.
-                    localStorage.removeItem('API_TOKEN');
-                    TOKEN = null;
+                    // Сервер отклонил сессию — возвращаемся к экрану входа.
                     ws = null;
                     messagesEl.innerHTML = '';
                     setStatus('не в сети', 'bg-slate-200 text-slate-600');
@@ -187,14 +183,12 @@
                 ws.close();
             };
         }
-        // --- Проверка сохранённого токена при загрузке ------------------------
+        // --- Проверка cookie-сессии при загрузке ------------------------------
         (async function start() {
-            if (TOKEN && await tokenIsValid(TOKEN)) {
+            if (await sessionIsValid()) {
                 hideLogin();
                 connect();
             } else {
-                localStorage.removeItem('API_TOKEN');
-                TOKEN = null;
                 showLogin('');
             }
         })();
@@ -213,9 +207,6 @@
                 });
 
                 if (res.ok) {
-                    const data = await res.json();
-                    TOKEN = data.token;
-                    localStorage.setItem('API_TOKEN', TOKEN);
                     loginCode.value = '';
                     hideLogin();
                     connect();
@@ -230,9 +221,12 @@
         });
 
         // --- Выход -------------------------------------------------------------
-        logoutEl.addEventListener('click', function () {
-            localStorage.removeItem('API_TOKEN');
-            TOKEN = null;
+        logoutEl.addEventListener('click', async function () {
+            try {
+                await fetch('/api/logout', { method: 'POST' });  // сервер сбросит cookie
+            } catch (err) {
+                console.error('logout error', err);
+            }
             if (ws) {
                 ws.onclose = null;  // не запускаем автопереподключение
                 ws.close();
@@ -253,8 +247,7 @@
                 const res = await fetch('/api/messages', {
                     method: 'POST',
                     headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + TOKEN
+                        'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ sender: 'user', text: text })
                 });
@@ -262,9 +255,7 @@
                 if (res.ok) {
                     input.value = '';
                 } else if (res.status === 401 || res.status === 403) {
-                    // Токен невалиден — сбрасываем сессию и просим код заново.
-                    localStorage.removeItem('API_TOKEN');
-                    TOKEN = null;
+                    // Сессия невалидна — сбрасываем и просим код заново.
                     if (ws) {
                         ws.onclose = null;
                         ws.close();
