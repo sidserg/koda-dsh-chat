@@ -40,7 +40,34 @@ def normalize_database_url(raw: str) -> str:
         if url.startswith(prefix):
             url = "postgresql://" + url[len(prefix):]
             break
-    return url
+    return _repair_missing_at(url)
+
+
+def _repair_missing_at(url: str) -> str:
+    """Восстановить потерянный разделитель '@' между паролем и хостом.
+
+    При вставке строки в переменные Amvera символ '@' иногда теряется,
+    и значение выглядит так::
+
+        postgresql://user:secret00731415926cnpg-chat-postgres-rw:5432/db
+
+    SQLAlchemy тогда читает ``00731415926cnpg-chat-postgres-rw:5432``
+    как порт и падает с ValueError. У managed-PostgreSQL в Amvera хост
+    всегда начинается с ``cnpg-``, поэтому разделитель можно вернуть.
+    """
+    prefix = "postgresql://"
+    if not url.startswith(prefix):
+        return url
+
+    authority, sep, tail = url[len(prefix):].partition("/")
+    if "@" in authority or "cnpg-" not in authority:
+        return url
+
+    idx = authority.find("cnpg-")
+    if idx <= 0:
+        return url
+
+    return prefix + authority[:idx] + "@" + authority[idx:] + sep + tail
 
 
 # --- Конфигурация подключения -------------------------------------------------
