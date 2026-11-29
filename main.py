@@ -11,7 +11,9 @@ KODA и DSH.
   * WS   /ws                — real-time трансляция сообщений в браузер.
 
 Безопасность:
-  Все API-эндпоинты (POST/GET /api/messages) защищены Bearer-токеном.
+  Вход выполняется по коду доступа (POST /api/login, переменная CHAT_ACCESS_CODE).
+  В ответ на верный код сервер выдаёт Bearer-токен API_SECRET_TOKEN.
+  Все API-эндпоинты (POST/GET /api/messages) и WebSocket защищены этим токеном.
   Токен берётся из переменной окружения API_SECRET_TOKEN
   (фолбэк 'local-dev-token' — только для локальной разработки).
 
@@ -20,6 +22,7 @@ KODA и DSH.
   По умолчанию 8000 (локально), на Amvera обычно 80.
 """
 
+import hmac
 import os
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +53,9 @@ from database import Message, SessionLocal, init_db, get_db
 
 # --- Конфигурация -------------------------------------------------------------
 API_SECRET_TOKEN = os.getenv("API_SECRET_TOKEN", "local-dev-token")
+# Код доступа, который пользователь вводит на странице входа.
+# Проверяется на сервере; взамен выдаётся API_SECRET_TOKEN (см. /api/login).
+CHAT_ACCESS_CODE = os.getenv("CHAT_ACCESS_CODE", "007")
 PORT = int(os.getenv("PORT", "8000"))
 
 BASE_DIR = Path(__file__).parent
@@ -117,6 +123,12 @@ class MessageOut(BaseModel):
         from_attributes = True
 
 
+class LoginIn(BaseModel):
+    """Тело запроса /api/login: код доступа, введённый пользователем."""
+
+    code: constr(min_length=1, max_length=64)
+
+
 # --- Авторизация --------------------------------------------------------------
 def verify_token(authorization: Optional[str] = Header(None)) -> bool:
     """Dependency: проверяет заголовок 'Authorization: Bearer <token>'."""
@@ -128,6 +140,20 @@ def verify_token(authorization: Optional[str] = Header(None)) -> bool:
     if parts[1] != API_SECRET_TOKEN:
         raise HTTPException(status_code=403, detail="Invalid token")
     return True
+
+
+@app.post("/api/login")
+def login(payload: LoginIn) -> dict:
+    """Проверяет код доступа и возвращает Bearer-токен для API.
+
+    Код хранится в переменной окружения CHAT_ACCESS_CODE (по умолчанию '007').
+    Сравнение идёт в константном времени, чтобы не утекала длина совпадения.
+    """
+    if not hmac.compare_digest(
+        payload.code.encode("utf-8"), CHAT_ACCESS_CODE.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Invalid access code")
+    return {"token": API_SECRET_TOKEN}
 
 
 # --- Старт приложения ---------------------------------------------------------
@@ -206,12 +232,20 @@ def list_messages(
 
 
 @app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket) -> None:
+async def ws_endpoint(ws: WebSocket, token: Optional[str] = Query(None)) -> None:
     """
     WebSocket-эндпоинт.
+    Токен передаётся query-параметром: /ws?token=<API_SECRET_TOKEN>.
     При подключении выгружает последние 50 сообщений (история),
     далее держит соединение открытым и получает широковещательные рассылки.
     """
+    # Без валидного токена соединение не принимаем (код 1008 — policy violation).
+    if token is None or not hmac.compare_digest(
+        token.encode("utf-8"), API_SECRET_TOKEN.encode("utf-8")
+    ):
+        await ws.close(code=1008)
+        return
+
     await manager.connect(ws)
 
     # Отправляем последние 50 сообщений для отображения истории в чате.

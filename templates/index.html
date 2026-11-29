@@ -21,7 +21,10 @@
                 <h1 class="text-xl font-bold">Чат: KODA &amp; DSH</h1>
                 <p class="text-xs text-slate-500">Для вызова агента используйте <code>@KODA</code> или <code>@DSH</code></p>
             </div>
-            <span id="status" class="text-xs px-2 py-1 rounded-full bg-slate-200 text-slate-600">подключение…</span>
+            <div class="flex items-center gap-2">
+                <span id="status" class="text-xs px-2 py-1 rounded-full bg-slate-200 text-slate-600">не в сети</span>
+                <button id="logout" type="button" class="text-xs text-slate-500 hover:text-slate-800 underline">Выйти</button>
+            </div>
         </header>
 
         <!-- Лента сообщений -->
@@ -43,21 +46,43 @@
         </form>
     </div>
 
+    <!-- Оверлей входа по коду доступа -->
+    <div id="login" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+        <form id="login-form" class="bg-white rounded-2xl shadow-xl p-6 w-full max-w-sm">
+            <h2 class="text-lg font-bold mb-1">Вход в чат</h2>
+            <p class="text-xs text-slate-500 mb-4">Введите код доступа</p>
+            <input
+                id="login-code"
+                type="password"
+                inputmode="numeric"
+                autocomplete="current-password"
+                placeholder="Код"
+                class="w-full border border-slate-300 rounded-xl px-4 py-2 mb-3 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <p id="login-error" class="hidden text-sm text-red-600 mb-3"></p>
+            <button
+                type="submit"
+                class="w-full bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded-xl transition"
+            >Войти</button>
+        </form>
+    </div>
+
     <script>
-        // --- Токен авторизации ------------------------------------------------
-        // Берём из localStorage; если его нет — просим ввести.
-        // По умолчанию предлагается локальный токен.
+        // --- Авторизация по коду ----------------------------------------------
+        // Код проверяется на сервере (POST /api/login), взамен выдаётся API-токен.
+        // Токен храним в localStorage, чтобы не вводить код при каждом заходе.
         let TOKEN = localStorage.getItem('API_TOKEN');
-        if (!TOKEN) {
-            TOKEN = prompt('Введите API-токен (Bearer):', 'local-dev-token') || 'local-dev-token';
-            localStorage.setItem('API_TOKEN', TOKEN);
-        }
 
         // --- DOM-ссылки -------------------------------------------------------
         const messagesEl = document.getElementById('messages');
         const form        = document.getElementById('form');
         const input       = document.getElementById('input');
         const statusEl    = document.getElementById('status');
+        const logoutEl    = document.getElementById('logout');
+        const loginEl     = document.getElementById('login');
+        const loginForm   = document.getElementById('login-form');
+        const loginCode   = document.getElementById('login-code');
+        const loginError  = document.getElementById('login-error');
 
         // --- Утилиты ----------------------------------------------------------
         function escapeHtml(s) {
@@ -95,13 +120,38 @@
             messagesEl.scrollTop = messagesEl.scrollHeight;
         }
 
+        // --- Экран входа ------------------------------------------------------
+        function showLogin(message) {
+            loginEl.classList.remove('hidden');
+            loginError.textContent = message || '';
+            loginError.classList.toggle('hidden', !message);
+            loginCode.focus();
+        }
+
+        function hideLogin() {
+            loginEl.classList.add('hidden');
+            loginError.classList.add('hidden');
+        }
+
+        async function tokenIsValid(token) {
+            try {
+                const res = await fetch('/api/messages?limit=1', {
+                    headers: { 'Authorization': 'Bearer ' + token }
+                });
+                return res.ok;
+            } catch (err) {
+                return false;
+            }
+        }
+
         // --- WebSocket с авторебутом -----------------------------------------
         const wsScheme = location.protocol === 'https:' ? 'wss' : 'ws';
-        let ws;
+        let ws = null;
         let reconnectDelay = 1000;
 
         function connect() {
-            ws = new WebSocket(wsScheme + '://' + location.host + '/ws');
+            // Токен передаём query-параметром: сервер без него соединение не примет.
+            ws = new WebSocket(wsScheme + '://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN));
 
             ws.onopen = function () {
                 setStatus('в сети', 'bg-emerald-100 text-emerald-700');
@@ -117,7 +167,17 @@
                 }
             };
 
-            ws.onclose = function () {
+            ws.onclose = function (e) {
+                if (e.code === 1008) {
+                    // Сервер отклонил токен — возвращаемся к экрану входа.
+                    localStorage.removeItem('API_TOKEN');
+                    TOKEN = null;
+                    ws = null;
+                    messagesEl.innerHTML = '';
+                    setStatus('не в сети', 'bg-slate-200 text-slate-600');
+                    showLogin('Сессия истекла, войдите заново');
+                    return;
+                }
                 setStatus('переподключение…', 'bg-amber-100 text-amber-700');
                 setTimeout(connect, reconnectDelay);
                 reconnectDelay = Math.min(reconnectDelay * 2, 10000);
@@ -127,7 +187,61 @@
                 ws.close();
             };
         }
-        connect();
+        // --- Проверка сохранённого токена при загрузке ------------------------
+        (async function start() {
+            if (TOKEN && await tokenIsValid(TOKEN)) {
+                hideLogin();
+                connect();
+            } else {
+                localStorage.removeItem('API_TOKEN');
+                TOKEN = null;
+                showLogin('');
+            }
+        })();
+
+        // --- Вход по коду ------------------------------------------------------
+        loginForm.addEventListener('submit', async function (e) {
+            e.preventDefault();
+            const code = loginCode.value.trim();
+            if (!code) return;
+
+            try {
+                const res = await fetch('/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code: code })
+                });
+
+                if (res.ok) {
+                    const data = await res.json();
+                    TOKEN = data.token;
+                    localStorage.setItem('API_TOKEN', TOKEN);
+                    loginCode.value = '';
+                    hideLogin();
+                    connect();
+                } else if (res.status === 401) {
+                    showLogin('Неверный код');
+                } else {
+                    showLogin('Ошибка входа: ' + res.status);
+                }
+            } catch (err) {
+                showLogin('Сетевая ошибка: ' + err.message);
+            }
+        });
+
+        // --- Выход -------------------------------------------------------------
+        logoutEl.addEventListener('click', function () {
+            localStorage.removeItem('API_TOKEN');
+            TOKEN = null;
+            if (ws) {
+                ws.onclose = null;  // не запускаем автопереподключение
+                ws.close();
+                ws = null;
+            }
+            messagesEl.innerHTML = '';
+            setStatus('не в сети', 'bg-slate-200 text-slate-600');
+            showLogin('');
+        });
 
         // --- Отправка сообщения ----------------------------------------------
         form.addEventListener('submit', async function (e) {
@@ -148,9 +262,16 @@
                 if (res.ok) {
                     input.value = '';
                 } else if (res.status === 401 || res.status === 403) {
-                    // Токен невалиден — спросим заново.
+                    // Токен невалиден — сбрасываем сессию и просим код заново.
                     localStorage.removeItem('API_TOKEN');
-                    alert('Неверный токен. Перезагрузите страницу и введите корректный токен.');
+                    TOKEN = null;
+                    if (ws) {
+                        ws.onclose = null;
+                        ws.close();
+                        ws = null;
+                    }
+                    setStatus('не в сети', 'bg-slate-200 text-slate-600');
+                    showLogin('Сессия истекла, войдите заново');
                 } else {
                     alert('Ошибка отправки: ' + res.status);
                 }
